@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Long Room — Immersive Demo</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: system-ui, sans-serif; }
+  #app { position: fixed; inset: 0; }
+  #overlay {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: rgba(0,0,0,0.65); color: #fff; z-index: 10; cursor: pointer;
+    text-align: center; flex-direction: column; gap: 12px;
+  }
+  #overlay.hidden { display: none; }
+  #overlay h2 { font-weight: 600; letter-spacing: 0.5px; margin: 0; }
+  #overlay p { margin: 0; opacity: 0.8; font-size: 14px; }
+  #crosshair {
+    position: fixed; top: 50%; left: 50%; width: 6px; height: 6px;
+    margin: -3px; border-radius: 50%; background: rgba(255,255,255,0.7);
+    z-index: 5; pointer-events: none;
+  }
+  #hint, #subtitle {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    color: #fff; z-index: 5; max-width: 80%; text-align: center; pointer-events: none;
+  }
+  #hint {
+    bottom: 64px; background: rgba(0,0,0,0.5); padding: 8px 16px;
+    border-radius: 20px; font-size: 15px; opacity: 0; transition: opacity 0.2s;
+  }
+  #hint.show { opacity: 1; }
+  #subtitle {
+    bottom: 56px; background: rgba(0,0,0,0.62); padding: 12px 22px;
+    border-radius: 8px; font-size: 17px; line-height: 1.5; display: none;
+  }
+  #subtitle.show { display: block; }
+  #loading {
+    position: fixed; top: 50%; left: 50%; transform: translate(-50%,-50%);
+    color: #fff; z-index: 8; font-size: 15px; opacity: 0.85;
+  }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="crosshair"></div>
+<div id="loading">Loading the Long Room…</div>
+<div id="hint"></div>
+<div id="subtitle"></div>
+<div id="overlay" class="hidden">
+  <h2>The Long Room — Trinity College Dublin</h2>
+  <p>Click to enter · WASD to walk · Mouse to look · E near the glowing point</p>
+  <p style="font-size:12px;opacity:0.6">Headphones recommended for spatial audio</p>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/",
+    "@sparkjsdev/spark": "https://cdn.jsdelivr.net/npm/@sparkjsdev/spark@latest/dist/spark.module.js"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from "three";
+import { PointerLockControls } from "three/addons/controls/PointerLockControls.js";
+import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
+
+// ===================== 可调常量 =====================
+const SPLAT_URL   = "long-room.spz";
+const IR_URL      = "ir.wav";          // 真实大教堂脉冲响应（卷积混响）
+const NARRATION_URL = "narration.wav"; // 英文旁白
+
+const START_POS = new THREE.Vector3(0.04, 1.20, 1.64);  // 出生点
+const LOOK_AT   = new THREE.Vector3(0.07, 1.26, 0.64);  // 初始朝向
+const HOTSPOT_POS = new THREE.Vector3(-1.04, 0.45, -3.99); // 《凯尔经》热点
+const HOTSPOT_RANGE = 2.5;
+const MOVE_SPEED = 2.5;
+
+// 走路头部晃动
+const BOB_FREQ = 8, BOB_AMP_Y = 0.016, BOB_AMP_X = 0.007;
+
+// 英文旁白字幕（与 narration.wav 内容一致；weight 用于按音频时长分配显示时间）
+const NARRATION_SCRIPT = [
+  { text: "Welcome to the Long Room of the Old Library at Trinity College Dublin.", weight: 1.0 },
+  { text: "Built between 1712 and 1732, this hall is nearly 65 metres long, and houses around 200,000 of the library's oldest books.", weight: 1.9 },
+  { text: "At its heart lies the Book of Kells — a lavishly illuminated manuscript of the four Gospels, created by monks around the year 800.", weight: 1.9 },
+  { text: "It is regarded as one of Ireland's greatest cultural treasures, and a masterpiece of insular illumination.", weight: 1.4 },
+];
+
+// ===================== 渲染器 / 场景 =====================
+const app = document.getElementById("app");
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+app.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+
+// Spark 渲染器：必须加入场景，否则泼溅不渲染
+const spark = new SparkRenderer({ renderer });
+scene.add(spark);
+
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 2000);
+camera.position.copy(START_POS);
+camera.lookAt(LOOK_AT);
+
+window.addEventListener("resize", () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ===================== 加载高斯泼溅 =====================
+const longRoom = new SplatMesh({ url: SPLAT_URL });
+scene.add(longRoom);
+
+const overlay = document.getElementById("overlay");
+const loadingEl = document.getElementById("loading");
+
+longRoom.initialized.then(() => {
+  loadingEl.style.display = "none";
+  overlay.classList.remove("hidden");   // 加载完成才显示“进入”
+  camera.position.copy(START_POS);
+  camera.lookAt(LOOK_AT);
+}).catch((err) => {
+  loadingEl.textContent = "Failed to load splat: " + err;
+});
+
+// ===================== 第一人称控制 =====================
+const controls = new PointerLockControls(camera, renderer.domElement);
+overlay.addEventListener("click", () => { controls.lock(); initAudio(); });
+controls.addEventListener("lock", () => overlay.classList.add("hidden"));
+controls.addEventListener("unlock", () => overlay.classList.remove("hidden"));
+
+const move = { f: false, b: false, l: false, r: false };
+document.addEventListener("keydown", (e) => {
+  switch (e.code) {
+    case "KeyW": move.f = true; break;
+    case "KeyS": move.b = true; break;
+    case "KeyA": move.l = true; break;
+    case "KeyD": move.r = true; break;
+    case "KeyE": triggerHotspot(); break;
+  }
+});
+document.addEventListener("keyup", (e) => {
+  switch (e.code) {
+    case "KeyW": move.f = false; break;
+    case "KeyS": move.b = false; break;
+    case "KeyA": move.l = false; break;
+    case "KeyD": move.r = false; break;
+  }
+});
+
+const forwardVec = new THREE.Vector3();
+const rightVec = new THREE.Vector3();
+let bobTime = 0, stepAccum = 0;
+
+function updateMovement(delta) {
+  if (!controls.isLocked) return;
+
+  camera.getWorldDirection(forwardVec);
+  forwardVec.y = 0; forwardVec.normalize();
+  rightVec.crossVectors(forwardVec, camera.up).normalize();
+
+  const step = MOVE_SPEED * delta;
+  if (move.f) camera.position.addScaledVector(forwardVec, step);
+  if (move.b) camera.position.addScaledVector(forwardVec, -step);
+  if (move.r) camera.position.addScaledVector(rightVec, step);
+  if (move.l) camera.position.addScaledVector(rightVec, -step);
+
+  const moving = move.f || move.b || move.l || move.r;
+  if (moving) {
+    bobTime += delta * BOB_FREQ;
+    camera.position.y = START_POS.y + Math.sin(bobTime * 2) * BOB_AMP_Y;
+    camera.position.addScaledVector(rightVec, Math.cos(bobTime) * BOB_AMP_X);
+    stepAccum += delta * BOB_FREQ;
+    if (stepAccum > Math.PI) { stepAccum -= Math.PI; playFootstep(); }
+  } else {
+    bobTime = 0; stepAccum = 0;
+    camera.position.y += (START_POS.y - camera.position.y) * Math.min(1, delta * 8);
+  }
+}
+
+// ===================== 热点（金点 + 光晕） =====================
+function makeGlowTexture() {
+  const size = 128;
+  const cv = document.createElement("canvas");
+  cv.width = cv.height = size;
+  const g = cv.getContext("2d");
+  const grd = g.createRadialGradient(size/2, size/2, 0, size/2, size/2, size/2);
+  grd.addColorStop(0.0, "rgba(255,224,140,1.0)");
+  grd.addColorStop(0.3, "rgba(255,208,96,0.6)");
+  grd.addColorStop(1.0, "rgba(255,208,96,0.0)");
+  g.fillStyle = grd; g.fillRect(0, 0, size, size);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+const hotspotMat = new THREE.MeshBasicMaterial({ color: 0xffe08a, depthTest: false });
+const hotspot = new THREE.Mesh(new THREE.SphereGeometry(0.07, 20, 20), hotspotMat);
+hotspot.position.copy(HOTSPOT_POS);
+hotspot.renderOrder = 999;
+scene.add(hotspot);
+
+const glow = new THREE.Sprite(new THREE.SpriteMaterial({
+  map: makeGlowTexture(), transparent: true, opacity: 0.9,
+  depthTest: false, depthWrite: false, blending: THREE.AdditiveBlending,
+}));
+glow.scale.setScalar(0.55);
+glow.renderOrder = 998;
+hotspot.add(glow);
+
+const hint = document.getElementById("hint");
+const subtitle = document.getElementById("subtitle");
+let inRange = false;
+let narrationPlaying = false;
+let hotspotPulse = 0;
+
+function triggerHotspot() {
+  if (!inRange || narrationPlaying) return;
+  narrationPlaying = true;
+  playNarration();
+}
+
+// ===================== 字幕时间轴 =====================
+let subtitleTimers = [];
+function startSubtitleTimeline(durationSec) {
+  subtitleTimers.forEach((t) => clearTimeout(t));
+  subtitleTimers = [];
+  const total = NARRATION_SCRIPT.reduce((s, l) => s + l.weight, 0);
+  let elapsed = 0;
+  NARRATION_SCRIPT.forEach((line) => {
+    const at = elapsed;
+    subtitleTimers.push(setTimeout(() => {
+      subtitle.textContent = line.text;
+      subtitle.classList.add("show");
+    }, at * 1000));
+    elapsed += (line.weight / total) * durationSec;
+  });
+  subtitleTimers.push(setTimeout(() => {
+    subtitle.classList.remove("show");
+    narrationPlaying = false;
+  }, durationSec * 1000 + 500));
+}
+
+// ===================== 音频 =====================
+let listener, convolver, narrationSource;
+let audioReady = false;
+
+function initAudio() {
+  if (audioReady) return;
+  audioReady = true;
+  listener = new THREE.AudioListener();
+  camera.add(listener);
+  const ctx = listener.context;
+  if (ctx.state === "suspended") ctx.resume();
+
+  convolver = ctx.createConvolver();
+  loadOrGenerateIR(ctx).then((buf) => {
+    convolver.buffer = buf;
+    convolver.connect(ctx.destination);
+  });
+
+  // 旁白：空间定位音源，放在热点处，经过混响
+  narrationSource = new THREE.PositionalAudio(listener);
+  narrationSource.setRefDistance(3);
+  narrationSource.setRolloffFactor(1.0);
+  narrationSource.setDistanceModel("inverse");
+  hotspot.add(narrationSource);
+}
+
+function playNarration() {
+  initAudio();
+  const ctx = listener.context;
+  fetch(NARRATION_URL)
+    .then((r) => { if (!r.ok) throw new Error("no narration"); return r.arrayBuffer(); })
+    .then((data) => ctx.decodeAudioData(data))
+    .then((buf) => {
+      if (narrationSource.isPlaying) narrationSource.stop();
+      narrationSource.setBuffer(buf);
+      narrationSource.setVolume(1.0);
+      narrationSource.getOutput().disconnect();
+      narrationSource.getOutput().connect(convolver);
+      convolver.connect(ctx.destination); // 幂等，确保混响接到输出
+      narrationSource.play();
+      startSubtitleTimeline(buf.duration);
+    })
+    .catch(() => {
+      playPlaceholderChime(ctx);
+      startSubtitleTimeline(8);
+    });
+}
+
+function playFootstep() {
+  if (!audioReady || !convolver || !listener) return;
+  const ctx = listener.context;
+  const dur = 0.11;
+  const buf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * dur), ctx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) {
+    const t = i / d.length;
+    d[i] = (Math.random() * 2 - 1) * Math.pow(1 - t, 4);
+  }
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  const lp = ctx.createBiquadFilter();
+  lp.type = "lowpass"; lp.frequency.value = 380 + Math.random() * 120;
+  const g = ctx.createGain(); g.gain.value = 0.18 + Math.random() * 0.05;
+  src.connect(lp); lp.connect(g);
+  g.connect(ctx.destination);
+  if (convolver) g.connect(convolver);
+  src.start(); src.stop(ctx.currentTime + dur);
+}
+
+function playPlaceholderChime(ctx) {
+  const now = ctx.currentTime;
+  const notes = [392.0, 493.88, 587.33, 783.99];
+  notes.forEach((freq, i) => {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "triangle"; osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0, now + i * 0.18);
+    gain.gain.linearRampToValueAtTime(0.25, now + i * 0.18 + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.18 + 1.6);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    if (convolver) gain.connect(convolver);
+    osc.start(now + i * 0.18); osc.stop(now + i * 0.18 + 1.7);
+  });
+}
+
+function loadOrGenerateIR(ctx) {
+  return fetch(IR_URL)
+    .then((r) => { if (!r.ok) throw new Error("no ir"); return r.arrayBuffer(); })
+    .then((data) => ctx.decodeAudioData(data))
+    .catch(() => {
+      // 兜底：合成一段大厅混响尾巴
+      const len = Math.floor(ctx.sampleRate * 3.2);
+      const b = ctx.createBuffer(2, len, ctx.sampleRate);
+      for (let ch = 0; ch < 2; ch++) {
+        const dd = b.getChannelData(ch);
+        for (let i = 0; i < len; i++) {
+          const t = i / len;
+          dd[i] = (Math.random() * 2 - 1) * Math.pow(1 - t, 2.5);
+        }
+      }
+      return b;
+    });
+}
+
+// ===================== 主循环 =====================
+const clock = new THREE.Clock();
+function animate() {
+  requestAnimationFrame(animate);
+  const delta = Math.min(clock.getDelta(), 0.1);
+
+  updateMovement(delta);
+
+  // 热点呼吸
+  hotspotPulse += delta;
+  hotspot.scale.setScalar(1 + 0.12 * Math.sin(hotspotPulse * 3));
+
+  // 距离检测
+  const dist = camera.position.distanceTo(HOTSPOT_POS);
+  inRange = dist < HOTSPOT_RANGE;
+  if (inRange && !narrationPlaying) {
+    hint.textContent = "Press E — the Book of Kells";
+    hint.classList.add("show");
+  } else {
+    hint.classList.remove("show");
+  }
+
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+</html>
